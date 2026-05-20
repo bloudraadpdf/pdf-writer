@@ -93,6 +93,8 @@ mod buf;
 mod chunk;
 mod color;
 mod content;
+#[cfg(feature = "encryption")]
+mod encryption;
 mod files;
 mod font;
 mod forms;
@@ -104,6 +106,11 @@ mod renumber;
 mod structure;
 mod transitions;
 mod xobject;
+
+#[cfg(feature = "encryption")]
+pub use encryption::Encrypt;
+#[cfg(feature = "encryption")]
+pub use encryption::{EncryptionParameters, EncryptionState, Permissions};
 
 /// Strongly typed writers for specific PDF structures.
 pub mod writers {
@@ -208,7 +215,7 @@ pub use self::content::Content;
 pub use self::object::{
     Array, Date, Dict, Filter, Finish, LanguageIdentifier, Name, Null, Obj, Primitive,
     Rect, Ref, Rewrite, Str, Stream, TextStr, TextStrLike, TextStrWithLang, TypedArray,
-    TypedDict, Writer,
+    TypedDict, Unencrypted, Writer,
 };
 
 use std::fmt::{self, Debug, Formatter};
@@ -310,6 +317,94 @@ impl Pdf {
     pub fn document_info(&mut self, id: Ref) -> DocumentInfo<'_> {
         self.trailer_data.info_id = Some(id);
         self.indirect(id).start()
+    }
+
+    /// Configure AES-256 PDF encryption (Standard Security Handler V=5,
+    /// R=6 per ISO 32000-2 §7.6.4 — "AESV3"). Available behind the
+    /// `encryption` Cargo feature.
+    ///
+    /// Every subsequent string and stream emitted into the PDF is
+    /// transparently encrypted with the file encryption key, using a
+    /// fresh 16-byte AES-CBC IV prepended to the ciphertext. The
+    /// `/Encrypt` dictionary itself, the `/ID` array in the trailer,
+    /// and (when `parameters.encrypt_metadata` is `false`) the
+    /// metadata stream are exempted — they remain plaintext per the
+    /// spec.
+    ///
+    /// If no file identifier has been set via [`Self::set_file_id`]
+    /// before calling this method, a random one is generated. It is
+    /// never derived from the file encryption key: the `/ID` array is
+    /// written in the clear (§7.6.2), and under V=5/R=6 the key is
+    /// recovered from `/UE`/`/OE` (Algorithm 2.A), never from `/ID`.
+    ///
+    /// The `id` reference becomes the indirect object holding the
+    /// `/Encrypt` dictionary; it must not be reused for any other
+    /// object in the document.
+    ///
+    /// # Order of calls
+    ///
+    /// Call this method **before** writing any indirect object whose
+    /// strings or streams should be encrypted. Calls made after some
+    /// objects have already been written will leave those objects in
+    /// the clear and only encrypt subsequent ones, which produces an
+    /// inconsistent file that no compliant reader will accept.
+    #[cfg(feature = "encryption")]
+    pub fn encrypt(&mut self, id: Ref, parameters: encryption::EncryptionParameters) {
+        self.encrypt_with_state(id, encryption::EncryptionState::derive(&parameters));
+    }
+
+    /// Encrypt using a pre-derived [`EncryptionState`].
+    ///
+    /// Use this instead of [`Self::encrypt`] when a document's content objects
+    /// are built as separate [`Chunk`](crate::Chunk)s: [derive](encryption::EncryptionState::derive)
+    /// the state once, apply it to every content chunk with
+    /// [`Chunk::set_encryption`](crate::Chunk::set_encryption), and pass the
+    /// same value here so the `/Encrypt` dictionary and every directly-written
+    /// object share the chunks' encryption key. Because AESV3 keys objects with
+    /// the file key directly (never a per-object key), one state encrypts every
+    /// object regardless of its final number. The same ordering rules as
+    /// [`Self::encrypt`] apply.
+    #[cfg(feature = "encryption")]
+    pub fn encrypt_with_state(&mut self, id: Ref, state: encryption::EncryptionState) {
+        // Ensure a /ID is present. If the caller set none, generate a
+        // random one. It must NOT contain key material: /ID is written
+        // in the clear (§7.6.2), and under V=5/R=6 the file key is
+        // recovered from /UE or /OE (Algorithm 2.A), never from /ID.
+        if self.trailer_data.file_id.is_none() {
+            let (a, b) = encryption::random_id_pair();
+            self.trailer_data.file_id = Some((a.to_vec(), b.to_vec()));
+        }
+
+        // Write the /Encrypt dict in clear: the security handler's
+        // own configuration is read by the consumer before any key
+        // is available, so it must not be encrypted.
+        self.chunk.buf.push_encryption_bypass();
+        {
+            let mut encrypt: encryption::Encrypt = self.indirect(id).start();
+            encrypt.standard(&state);
+        }
+        self.chunk.buf.pop_encryption_bypass();
+
+        // From this point on, every string and stream emitted into
+        // this Pdf's main buffer is encrypted with `state`.
+        self.chunk.buf.encryption = Some(state);
+        self.trailer_data.encrypt_id = Some(id);
+    }
+
+    /// Run `f` with encryption suspended, so any strings and streams it
+    /// writes are emitted in the clear. Use for the objects ISO 32000-2
+    /// §7.6.2 exempts from encryption that pdf-writer does not bracket
+    /// automatically — for example the document metadata stream when the
+    /// security handler was configured with `encrypt_metadata = false`,
+    /// or a signature dictionary's `/Contents`. A no-op when the document
+    /// is not encrypted. Nested calls are balanced (the bypass is a
+    /// counter), so calling it inside another `unencrypted` scope is safe.
+    #[cfg(feature = "encryption")]
+    pub fn unencrypted<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.chunk.buf.push_encryption_bypass();
+        let result = f(self);
+        self.chunk.buf.pop_encryption_bypass();
+        result
     }
 
     /// Write the cross-reference table and file trailer and return the
@@ -514,6 +609,11 @@ struct TrailerData {
     catalog_id: Option<Ref>,
     info_id: Option<Ref>,
     file_id: Option<(Vec<u8>, Vec<u8>)>,
+    /// Reference of the document's `/Encrypt` dictionary, if
+    /// [`Pdf::encrypt`] has been called. Always emitted as the
+    /// trailer's `/Encrypt` entry per ISO 32000-2 §7.5.5.
+    #[cfg(feature = "encryption")]
+    encrypt_id: Option<Ref>,
 }
 
 impl TrailerData {
@@ -528,10 +628,25 @@ impl TrailerData {
             dict.pair(Name(b"Info"), info_id);
         }
 
+        #[cfg(feature = "encryption")]
+        if let Some(encrypt_id) = self.encrypt_id {
+            dict.pair(Name(b"Encrypt"), encrypt_id);
+        }
+
         if let Some(file_id) = &self.file_id {
+            // The two `/ID` strings must be transmitted in clear even
+            // in an encrypted document — the consumer needs them to
+            // derive the AES-256 key. Bracket the writes in an
+            // encryption-bypass scope so `Str::write` does not turn
+            // them into ciphertext.
+            #[cfg(feature = "encryption")]
+            dict.buf.push_encryption_bypass();
             let mut ids = dict.insert(Name(b"ID")).array();
             ids.item(Str(&file_id.0));
             ids.item(Str(&file_id.1));
+            ids.finish();
+            #[cfg(feature = "encryption")]
+            dict.buf.pop_encryption_bypass();
         }
     }
 }

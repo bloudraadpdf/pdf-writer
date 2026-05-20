@@ -36,6 +36,31 @@ where
 
 impl<T: Primitive> Primitive for &T where T: Copy {}
 
+/// Wraps a primitive so that it is written with document encryption
+/// suspended, even inside an otherwise-encrypted indirect object.
+///
+/// This is needed for a signature dictionary's `/Contents` value: ISO
+/// 32000-2 §7.6.2 exempts that hexadecimal string from encryption while the
+/// other strings in the same dictionary (`/Reason`, `/Location`, …) are
+/// encrypted normally. Without encryption configured this is a transparent
+/// pass-through.
+pub struct Unencrypted<T>(pub T);
+
+impl<T: Primitive> Sealed for Unencrypted<T> {
+    const STARTS_WITH_DELIMITER: bool = T::STARTS_WITH_DELIMITER;
+
+    #[inline]
+    fn write(self, buf: &mut Buf) {
+        #[cfg(feature = "encryption")]
+        buf.push_encryption_bypass();
+        self.0.write(buf);
+        #[cfg(feature = "encryption")]
+        buf.pop_encryption_bypass();
+    }
+}
+
+impl<T: Primitive> Primitive for Unencrypted<T> {}
+
 impl Sealed for bool {
     const STARTS_WITH_DELIMITER: bool = false;
 
@@ -100,6 +125,21 @@ impl Sealed for Str<'_> {
 
     fn write(self, buf: &mut Buf) {
         buf.limits.register_str_len(self.0.len());
+
+        // When encryption is active, every string object is written
+        // as a hex string containing a per-string IV followed by the
+        // AES-256-CBC ciphertext (ISO 32000-2 §7.6.3.3). The clear-
+        // text formatting below is bypassed in that case.
+        #[cfg(feature = "encryption")]
+        if let Some(ciphertext) = buf.encrypt_payload(self.0) {
+            buf.reserve(2 + 2 * ciphertext.len());
+            buf.push(b'<');
+            for &byte in &ciphertext {
+                buf.push_hex(byte);
+            }
+            buf.push(b'>');
+            return;
+        }
 
         // We use:
         // - Literal strings for ASCII with nice escape sequences to make it
@@ -168,6 +208,35 @@ impl Sealed for TextStr<'_> {
 
     fn write(self, buf: &mut Buf) {
         buf.limits.register_str_len(self.0.len());
+
+        // Under encryption, build the PDFDocEncoding/UTF-16BE byte
+        // representation as if writing a clear hex string, then route
+        // the bytes through [`Buf::encrypt_payload`] which prepends
+        // the IV and AES-256-CBC-encrypts the lot. The clearpath
+        // logic remains untouched for non-encrypted documents.
+        #[cfg(feature = "encryption")]
+        if buf.encryption_active() {
+            let mut bytes = Vec::new();
+            if self.0.bytes().all(|b| matches!(b, 32..=126)) {
+                bytes.extend_from_slice(self.0.as_bytes());
+            } else {
+                // BOM for UTF-16BE.
+                bytes.push(0xFE);
+                bytes.push(0xFF);
+                for value in self.0.encode_utf16() {
+                    bytes.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            if let Some(ciphertext) = buf.encrypt_payload(&bytes) {
+                buf.reserve(2 + 2 * ciphertext.len());
+                buf.push(b'<');
+                for &byte in &ciphertext {
+                    buf.push_hex(byte);
+                }
+                buf.push(b'>');
+                return;
+            }
+        }
 
         // ASCII and PDFDocEncoding match for 32 up to 126.
         if self.0.bytes().all(|b| matches!(b, 32..=126)) {
@@ -270,6 +339,38 @@ impl<'a, 'b> Sealed for TextStrWithLang<'a, 'b> {
         }
 
         buf.limits.register_str_len(len);
+
+        // Under encryption, build the same UTF-16BE byte sequence the clear
+        // path hex-encodes (BOM + U+001B-delimited language tags + text), then
+        // route it through `encrypt_payload` (IV + AES-256-CBC) — a
+        // language-tagged text string is an ordinary string and `/StrF` applies
+        // to it just as it does to `TextStr`.
+        #[cfg(feature = "encryption")]
+        if buf.encryption_active() {
+            let mut bytes = vec![0xFE, 0xFF];
+            for (lang, text) in self.0 {
+                bytes.extend_from_slice(&[0x00, 0x1B]);
+                bytes.extend_from_slice(&u16::from(lang.lang[0]).to_be_bytes());
+                bytes.extend_from_slice(&u16::from(lang.lang[1]).to_be_bytes());
+                if let Some(region) = lang.region {
+                    bytes.extend_from_slice(&u16::from(region[0]).to_be_bytes());
+                    bytes.extend_from_slice(&u16::from(region[1]).to_be_bytes());
+                }
+                bytes.extend_from_slice(&[0x00, 0x1B]);
+                for value in text.encode_utf16() {
+                    bytes.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            if let Some(ciphertext) = buf.encrypt_payload(&bytes) {
+                buf.reserve(2 + 2 * ciphertext.len());
+                buf.push(b'<');
+                for &byte in &ciphertext {
+                    buf.push_hex(byte);
+                }
+                buf.push(b'>');
+                return;
+            }
+        }
 
         // Escape sequences for languages may only appear in Unicode-encoded
         // text strings, see clause 7.9.2.2 of ISO 32000-1:2008.
@@ -925,7 +1026,7 @@ impl<'a, T> TypedArray<'a, T> {
 
 /// Writer for a dictionary.
 pub struct Dict<'a> {
-    buf: &'a mut Buf,
+    pub(crate) buf: &'a mut Buf,
     indirect: bool,
     indent: u8,
     settings: Settings,
@@ -1107,7 +1208,7 @@ impl<'a, T> TypedDict<'a, T> {
 /// Writer for an indirect stream object.
 pub struct Stream<'a> {
     dict: ManuallyDrop<Dict<'a>>,
-    data: &'a [u8],
+    data: std::borrow::Cow<'a, [u8]>,
 }
 
 impl<'a> Stream<'a> {
@@ -1117,6 +1218,24 @@ impl<'a> Stream<'a> {
     /// `i32::MAX`.
     pub(crate) fn start(obj: Obj<'a>, data: &'a [u8]) -> Self {
         assert!(obj.indirect);
+
+        // When encryption is active, the body bytes go through
+        // AES-256-CBC with a per-stream 16-byte IV prepended (ISO
+        // 32000-2 §7.6.3.3) BEFORE `/Length` is written, so the dict
+        // reports the post-encryption size.
+        let data: std::borrow::Cow<'a, [u8]> = {
+            #[cfg(feature = "encryption")]
+            {
+                match obj.buf.encrypt_payload(data) {
+                    Some(ciphertext) => std::borrow::Cow::Owned(ciphertext),
+                    None => std::borrow::Cow::Borrowed(data),
+                }
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                std::borrow::Cow::Borrowed(data)
+            }
+        };
 
         let mut dict = obj.dict();
         dict.pair(

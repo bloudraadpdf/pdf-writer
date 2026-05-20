@@ -67,6 +67,21 @@ impl Chunk {
         }
     }
 
+    /// Encrypt this chunk's strings and streams with the given
+    /// [`EncryptionState`](crate::EncryptionState).
+    ///
+    /// Apply the SAME state the document's [`Pdf`](crate::Pdf) uses (via
+    /// [`Pdf::encrypt_with_state`](crate::Pdf::encrypt_with_state)) so content
+    /// built in separate chunks is encrypted under the document's one file key.
+    /// Because AESV3 keys objects with the file key directly, the chunk's
+    /// placeholder object numbers (renumbered on merge) do not affect the
+    /// ciphertext, and merging leaves the encrypted strings/streams intact
+    /// while patching only the clear `N G R` reference tokens.
+    #[cfg(feature = "encryption")]
+    pub fn set_encryption(&mut self, state: crate::encryption::EncryptionState) {
+        self.buf.encryption = Some(state);
+    }
+
     /// The number of bytes that were written so far.
     #[inline]
     #[allow(clippy::len_without_is_empty)]
