@@ -767,6 +767,89 @@ mod tests {
         }
 
         #[test]
+        fn finish_with_xref_stream_does_not_encrypt_the_xref_body() {
+            // ISO 32000-2 §7.6.1 enumerates the cross-reference
+            // stream among the objects that "shall not be encrypted".
+            // This test pins the behaviour: `finish_with_xref_stream`
+            // must bracket the xref stream emission in an encryption
+            // bypass so the body bytes stay in clear even when the
+            // document has been put under encryption.
+            //
+            // Build a minimal encrypted document, finish via xref
+            // stream, and assert the resulting bytes contain the
+            // unencrypted `/Type /XRef` marker. If the xref body
+            // were encrypted, the dict key bytes would still be
+            // legible (the dict ITSELF was always emitted in clear),
+            // but the body would be encrypted under a fresh IV that
+            // would shift every subsequent offset, breaking the
+            // trailer; the more robust correctness gate is to also
+            // verify the body length matches the dict-declared
+            // `/Length` and that `startxref` points at the dict.
+            let mut pdf = Pdf::new();
+            pdf.encrypt(Ref::new(99), EncryptionParameters::new("u", "o"));
+            pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+            pdf.pages(Ref::new(2)).count(0);
+            let xref_id = Ref::new(50);
+            let bytes = pdf.finish_with_xref_stream(xref_id);
+
+            assert!(
+                contains(&bytes, b"/Type /XRef"),
+                "/Type /XRef marker missing from encrypted xref-stream PDF",
+            );
+            assert!(
+                contains(&bytes, b"/Encrypt 99 0 R"),
+                "/Encrypt trailer entry missing from xref-stream PDF",
+            );
+
+            // Correctness gate: locate the xref stream body and
+            // compare its actual byte length to the dict-declared
+            // `/Length`. If the body were encrypted, the trailing
+            // ciphertext would carry an extra 16-byte IV plus PKCS-7
+            // padding (≥ 17 extra bytes), and the lengths would
+            // diverge. The xref stream dict declares `/Length`
+            // BEFORE any of `/Type /XRef`, `/W`, or `/Size`, so we
+            // locate it as the LAST `/Length ` key that appears in
+            // the prefix preceding the `\nstream\n` boundary —
+            // disambiguating it from the `/Encrypt` dict's earlier
+            // `/Length 256` (the AES key size in bits).
+            //
+            // Anchor on `"\nstream\n"`; the leading `\n` rules out
+            // a false match inside `endstream`.
+            let stream_marker = b"\nstream\n";
+            let stream_idx = bytes
+                .windows(stream_marker.len())
+                .rposition(|w| w == stream_marker)
+                .expect("xref stream `\\nstream\\n` boundary missing");
+            let body_start = stream_idx + stream_marker.len();
+            let body_end = body_start
+                + bytes[body_start..]
+                    .windows(b"\nendstream".len())
+                    .position(|w| w == b"\nendstream")
+                    .expect("`\\nendstream` terminator missing");
+            let actual_body_len = body_end - body_start;
+
+            let len_marker = b"/Length ";
+            let length_idx = bytes[..stream_idx]
+                .windows(len_marker.len())
+                .rposition(|w| w == len_marker)
+                .expect("xref stream dict must declare /Length");
+            let after = &bytes[length_idx + len_marker.len()..];
+            let digits = after
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .expect("/Length value must be terminated");
+            let declared_len: usize =
+                std::str::from_utf8(&after[..digits]).unwrap().parse().unwrap();
+
+            assert_eq!(
+                actual_body_len, declared_len,
+                "xref stream body length ({actual_body_len}) does not match \
+                 declared /Length ({declared_len}) — the body is likely \
+                 encrypted, which ISO 32000-2 §7.6.1 forbids",
+            );
+        }
+
+        #[test]
         fn explicit_file_id_is_preserved() {
             let mut pdf = Pdf::new();
             pdf.set_file_id((b"OriginalId1".to_vec(), b"OriginalId2".to_vec()));
