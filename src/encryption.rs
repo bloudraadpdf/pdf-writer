@@ -861,6 +861,105 @@ mod tests {
         }
 
         #[test]
+        fn finish_with_xref_stream_does_not_encrypt_the_xref_body() {
+            // ISO 32000-2 §7.5.8.2: "The cross-reference stream shall
+            // not be encrypted..." (reinforced by the /StmF row of
+            // Table 20 in §7.6.2). `finish_with_xref_stream` must
+            // bracket the xref emission in an encryption bypass so the
+            // body bytes stay in clear even under document encryption.
+            //
+            // Oracle: with the default (uncompressed) xref filter the
+            // clear body is exactly `/Size * (W0 + W1 + W2)` bytes. An
+            // encrypted body would instead be a 16-byte IV followed by
+            // block-aligned AES-CBC ciphertext (plus a full PKCS#7 pad
+            // block), so it can never equal that product. This oracle is
+            // independent of the stream's own `/Length`, which tracks
+            // whatever bytes were emitted and so is a circular check.
+            let mut pdf = Pdf::new();
+            pdf.encrypt(Ref::new(99), EncryptionParameters::new("u", "o"));
+            pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+            pdf.pages(Ref::new(2)).count(0);
+            let xref_id = Ref::new(50);
+            let bytes = pdf.finish_with_xref_stream(xref_id);
+
+            assert!(
+                contains(&bytes, b"/Type /XRef"),
+                "/Type /XRef marker missing from encrypted xref-stream PDF",
+            );
+            assert!(
+                contains(&bytes, b"/Encrypt 99 0 R"),
+                "/Encrypt trailer entry missing from xref-stream PDF",
+            );
+
+            // Locate the xref stream body (anchor on `"\nstream\n"`; the
+            // leading `\n` rules out a false match inside `endstream`).
+            let stream_marker = b"\nstream\n";
+            let stream_idx = bytes
+                .windows(stream_marker.len())
+                .rposition(|w| w == stream_marker)
+                .expect("xref stream `\\nstream\\n` boundary missing");
+            let body_start = stream_idx + stream_marker.len();
+            let body_end = body_start
+                + bytes[body_start..]
+                    .windows(b"\nendstream".len())
+                    .position(|w| w == b"\nendstream")
+                    .expect("`\\nendstream` terminator missing");
+            let actual_body_len = body_end - body_start;
+
+            // Independently derive the clear body size from the xref
+            // dict's own /Size and /W (never from its /Length). The
+            // default xref stream is uncompressed, so the clear body is
+            // exactly /Size rows of (W0 + W1 + W2) bytes.
+            let dict = &bytes[..stream_idx];
+            let xref_dict = &dict[dict
+                .windows(b"/Type /XRef".len())
+                .rposition(|w| w == b"/Type /XRef")
+                .expect("xref dict must declare /Type /XRef")..];
+            assert!(
+                !contains(xref_dict, b"/Filter"),
+                "test assumes the default uncompressed xref stream",
+            );
+            let size = {
+                let i = xref_dict
+                    .windows(b"/Size ".len())
+                    .position(|w| w == b"/Size ")
+                    .expect("xref dict must declare /Size")
+                    + b"/Size ".len();
+                let end = xref_dict[i..]
+                    .iter()
+                    .position(|b| !b.is_ascii_digit())
+                    .expect("/Size value must be terminated");
+                std::str::from_utf8(&xref_dict[i..i + end])
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            let row_width: usize = {
+                let open = xref_dict
+                    .windows(b"/W [".len())
+                    .position(|w| w == b"/W [")
+                    .expect("xref dict must declare /W")
+                    + b"/W [".len();
+                let close =
+                    open + xref_dict[open..].iter().position(|&b| b == b']').expect("]");
+                std::str::from_utf8(&xref_dict[open..close])
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|s| s.parse::<usize>().unwrap())
+                    .sum()
+            };
+            let expected_clear_len = size * row_width;
+
+            assert_eq!(
+                actual_body_len, expected_clear_len,
+                "xref stream body is {actual_body_len} bytes but the clear \
+                 table is {expected_clear_len} (= /Size {size} * row width \
+                 {row_width}); the body is being encrypted, which ISO \
+                 32000-2 §7.5.8.2 forbids",
+            );
+        }
+
+        #[test]
         fn explicit_file_id_is_preserved() {
             let mut pdf = Pdf::new();
             pdf.set_file_id((b"OriginalId1".to_vec(), b"OriginalId2".to_vec()));
