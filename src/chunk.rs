@@ -305,6 +305,19 @@ impl Chunk {
     pub fn metadata<'a>(&'a mut self, id: Ref, bytes: &'a [u8]) -> Metadata<'a> {
         Metadata::start(self.stream(id, bytes))
     }
+
+    /// Start writing an optional content group dictionary. PDF 1.5+.
+    pub fn optional_content_group(&mut self, id: Ref) -> OptionalContentGroup<'_> {
+        self.indirect(id).start()
+    }
+
+    /// Start writing an optional content membership dictionary. PDF 1.5+.
+    pub fn optional_content_membership(
+        &mut self,
+        id: Ref,
+    ) -> OptionalContentMembership<'_> {
+        self.indirect(id).start()
+    }
 }
 
 /// Graphics and content.

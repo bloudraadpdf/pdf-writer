@@ -98,6 +98,7 @@ mod font;
 mod forms;
 mod functions;
 mod object;
+mod optional;
 mod renditions;
 mod renumber;
 mod structure;
@@ -136,6 +137,12 @@ pub mod writers {
     };
     pub use object::{
         DecodeParms, NameTree, NameTreeEntries, NumberTree, NumberTreeEntries,
+    };
+    pub use optional::{
+        OptionalContentConfiguration, OptionalContentGroup, OptionalContentMembership,
+        OptionalContentProperties, OptionalContentUsage, UsageApplication,
+        UsageCreatorInfo, UsageExport, UsageLanguage, UsagePageElement, UsagePrint,
+        UsageUser, UsageView, UsageZoom,
     };
     pub use renditions::{MediaClip, MediaPermissions, MediaPlayParams, Rendition};
     pub use structure::{
@@ -179,6 +186,11 @@ pub mod types {
     };
     pub use functions::{InterpolationOrder, PostScriptOp};
     pub use object::Predictor;
+    pub use optional::{
+        OptionalContentBaseState, OptionalContentIntent, OptionalContentListMode,
+        OptionalContentMembershipPolicy, OptionalContentState, PageElementSubtype,
+        UsageEvent, UsageUserKind,
+    };
     pub use renditions::{MediaClipType, RenditionType, TempFileType};
     pub use structure::{
         BlockLevelRoleSubtype, Direction, InlineLevelRoleSubtype,

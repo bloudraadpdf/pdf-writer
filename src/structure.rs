@@ -155,6 +155,16 @@ impl Catalog<'_> {
     pub fn associated_files(&mut self) -> TypedArray<'_, FileSpec<'_>> {
         self.insert(Name(b"AF")).array().typed()
     }
+
+    /// Start writing the `/OCProperties` dictionary to specify the document's
+    /// optional content groups (layers) and their default and alternative
+    /// configurations. PDF 1.5+.
+    ///
+    /// Required when the document contains any optional content; see
+    /// [`OptionalContentProperties`].
+    pub fn oc_properties(&mut self) -> OptionalContentProperties<'_> {
+        self.insert(Name(b"OCProperties")).start()
+    }
 }
 
 deref!('a, Catalog<'a> => Dict<'a>, dict);
