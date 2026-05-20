@@ -487,6 +487,15 @@ impl Pdf {
 
         let (xref_data, filter) = filter(writer.buf);
 
+        // ISO 32000-2 §7.5.8.2: "The cross-reference stream shall not
+        // be encrypted..." (reinforced by the /StmF row of Table 20 in
+        // §7.6.2). Push an encryption bypass around the stream emission
+        // so the body bytes are written in clear even when the document
+        // has been encrypted via `Pdf::encrypt`. The bypass is a no-op
+        // when encryption is not active.
+        #[cfg(feature = "encryption")]
+        buf.push_encryption_bypass();
+
         let mut stream =
             Stream::start(Obj::indirect(&mut buf, xref_id, settings), &xref_data);
 
@@ -517,6 +526,9 @@ impl Pdf {
             .item(2);
 
         stream.finish();
+
+        #[cfg(feature = "encryption")]
+        buf.pop_encryption_bypass();
 
         finish_trailer(buf, xref_offset, &[])
     }
