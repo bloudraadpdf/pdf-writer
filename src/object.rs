@@ -101,6 +101,21 @@ impl Sealed for Str<'_> {
     fn write(self, buf: &mut Buf) {
         buf.limits.register_str_len(self.0.len());
 
+        // When encryption is active, every string object is written
+        // as a hex string containing a per-string IV followed by the
+        // AES-256-CBC ciphertext (ISO 32000-2 §7.6.3.3). The clear-
+        // text formatting below is bypassed in that case.
+        #[cfg(feature = "encryption")]
+        if let Some(ciphertext) = buf.encrypt_payload(self.0) {
+            buf.reserve(2 + 2 * ciphertext.len());
+            buf.push(b'<');
+            for &byte in &ciphertext {
+                buf.push_hex(byte);
+            }
+            buf.push(b'>');
+            return;
+        }
+
         // We use:
         // - Literal strings for ASCII with nice escape sequences to make it
         //   also be represented fully in visible ASCII. We also escape
@@ -168,6 +183,35 @@ impl Sealed for TextStr<'_> {
 
     fn write(self, buf: &mut Buf) {
         buf.limits.register_str_len(self.0.len());
+
+        // Under encryption, build the PDFDocEncoding/UTF-16BE byte
+        // representation as if writing a clear hex string, then route
+        // the bytes through [`Buf::encrypt_payload`] which prepends
+        // the IV and AES-256-CBC-encrypts the lot. The clearpath
+        // logic remains untouched for non-encrypted documents.
+        #[cfg(feature = "encryption")]
+        if buf.encryption_active() {
+            let mut bytes = Vec::new();
+            if self.0.bytes().all(|b| matches!(b, 32..=126)) {
+                bytes.extend_from_slice(self.0.as_bytes());
+            } else {
+                // BOM for UTF-16BE.
+                bytes.push(0xFE);
+                bytes.push(0xFF);
+                for value in self.0.encode_utf16() {
+                    bytes.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            if let Some(ciphertext) = buf.encrypt_payload(&bytes) {
+                buf.reserve(2 + 2 * ciphertext.len());
+                buf.push(b'<');
+                for &byte in &ciphertext {
+                    buf.push_hex(byte);
+                }
+                buf.push(b'>');
+                return;
+            }
+        }
 
         // ASCII and PDFDocEncoding match for 32 up to 126.
         if self.0.bytes().all(|b| matches!(b, 32..=126)) {
@@ -925,7 +969,7 @@ impl<'a, T> TypedArray<'a, T> {
 
 /// Writer for a dictionary.
 pub struct Dict<'a> {
-    buf: &'a mut Buf,
+    pub(crate) buf: &'a mut Buf,
     indirect: bool,
     indent: u8,
     settings: Settings,
@@ -1107,7 +1151,7 @@ impl<'a, T> TypedDict<'a, T> {
 /// Writer for an indirect stream object.
 pub struct Stream<'a> {
     dict: ManuallyDrop<Dict<'a>>,
-    data: &'a [u8],
+    data: std::borrow::Cow<'a, [u8]>,
 }
 
 impl<'a> Stream<'a> {
@@ -1117,6 +1161,24 @@ impl<'a> Stream<'a> {
     /// `i32::MAX`.
     pub(crate) fn start(obj: Obj<'a>, data: &'a [u8]) -> Self {
         assert!(obj.indirect);
+
+        // When encryption is active, the body bytes go through
+        // AES-256-CBC with a per-stream 16-byte IV prepended (ISO
+        // 32000-2 §7.6.3.3) BEFORE `/Length` is written, so the dict
+        // reports the post-encryption size.
+        let data: std::borrow::Cow<'a, [u8]> = {
+            #[cfg(feature = "encryption")]
+            {
+                match obj.buf.encrypt_payload(data) {
+                    Some(ciphertext) => std::borrow::Cow::Owned(ciphertext),
+                    None => std::borrow::Cow::Borrowed(data),
+                }
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                std::borrow::Cow::Borrowed(data)
+            }
+        };
 
         let mut dict = obj.dict();
         dict.pair(

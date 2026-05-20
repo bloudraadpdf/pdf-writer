@@ -3,22 +3,106 @@ use std::ops::Deref;
 use super::Primitive;
 
 /// A buffer of arbitrary PDF content.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Buf {
     pub(crate) inner: Vec<u8>,
     pub(crate) limits: Limits,
+    /// Active AES-256 encryption state, set via
+    /// [`Pdf::encrypt`](crate::Pdf::encrypt). When present, every
+    /// [`Str`](super::Str) / [`TextStr`](super::TextStr) literal and
+    /// every [`Stream`](super::Stream) body emitted into this buffer
+    /// is wrapped with a per-string/stream IV and encrypted under the
+    /// document's file encryption key — except while
+    /// [`Self::bypass_count`] is non-zero (see
+    /// [`Self::push_encryption_bypass`]).
+    #[cfg(feature = "encryption")]
+    pub(crate) encryption: Option<crate::encryption::EncryptionState>,
+    /// Stack depth of in-progress no-encryption scopes. Entries that
+    /// the PDF spec forbids encrypting — the contents of `/Encrypt`,
+    /// the `/ID` strings in the trailer, and the metadata stream when
+    /// `/EncryptMetadata false` — push and pop this counter; encryption
+    /// is bypassed while it is greater than zero.
+    #[cfg(feature = "encryption")]
+    pub(crate) bypass_count: u32,
+}
+
+impl PartialEq for Buf {
+    fn eq(&self, other: &Self) -> bool {
+        // Comparing `inner` and `limits` is enough for every existing
+        // test; the encryption fields (cipher state and bypass
+        // counter) are transient and equality on them is not
+        // meaningful for byte-identity comparisons of two
+        // hand-constructed buffers.
+        self.inner == other.inner && self.limits == other.limits
+    }
 }
 
 impl Buf {
     pub(crate) fn new() -> Self {
-        Self { inner: Vec::new(), limits: Limits::new() }
+        Self {
+            inner: Vec::new(),
+            limits: Limits::new(),
+            #[cfg(feature = "encryption")]
+            encryption: None,
+            #[cfg(feature = "encryption")]
+            bypass_count: 0,
+        }
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Vec::with_capacity(capacity),
             limits: Limits::new(),
+            #[cfg(feature = "encryption")]
+            encryption: None,
+            #[cfg(feature = "encryption")]
+            bypass_count: 0,
         }
+    }
+
+    /// Whether the buffer should encrypt the next string or stream
+    /// body. False both when no encryption is configured and while a
+    /// caller-pushed bypass scope is active.
+    #[cfg(feature = "encryption")]
+    #[inline]
+    pub(crate) fn encryption_active(&self) -> bool {
+        self.bypass_count == 0 && self.encryption.is_some()
+    }
+
+    /// Encrypt `plaintext` as a single PDF string / stream body
+    /// (16-byte IV prepended), or return `None` if encryption is
+    /// inactive.
+    #[cfg(feature = "encryption")]
+    #[inline]
+    pub(crate) fn encrypt_payload(&self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        if self.encryption_active() {
+            self.encryption.as_ref().map(|s| s.encrypt(plaintext))
+        } else {
+            None
+        }
+    }
+
+    /// Push a no-encryption scope. While the scope is active, every
+    /// string and stream emitted to this buffer is written in clear,
+    /// even when encryption is otherwise configured. Pair with
+    /// [`Self::pop_encryption_bypass`].
+    #[cfg(feature = "encryption")]
+    #[inline]
+    pub(crate) fn push_encryption_bypass(&mut self) {
+        self.bypass_count = self.bypass_count.saturating_add(1);
+    }
+
+    /// Pop the most recent [`Self::push_encryption_bypass`].
+    ///
+    /// # Panics
+    /// Panics if called more times than [`Self::push_encryption_bypass`].
+    #[cfg(feature = "encryption")]
+    #[inline]
+    pub(crate) fn pop_encryption_bypass(&mut self) {
+        self.bypass_count = self
+            .bypass_count
+            .checked_sub(1)
+            .expect("pop_encryption_bypass without matching push");
     }
 
     /// Get the underlying bytes of the buffer.
