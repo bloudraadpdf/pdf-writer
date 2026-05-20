@@ -1043,6 +1043,20 @@ impl<'a> PropertyList<'a> {
     pub fn artifact(self) -> Artifact<'a> {
         Artifact::start_with_dict(self.dict)
     }
+
+    /// Write the `/OC` attribute to bind the marked content sequence to an
+    /// optional content group or membership dictionary. PDF 1.5+.
+    ///
+    /// `id` must reference an
+    /// [`OptionalContentGroup`](crate::writers::OptionalContentGroup) or an
+    /// [`OptionalContentMembership`](crate::writers::OptionalContentMembership)
+    /// dictionary; the viewer shows the marked sequence only when the
+    /// referenced group (or membership policy) is on.
+    #[inline]
+    pub fn oc(&mut self, id: Ref) -> &mut Self {
+        self.pair(Name(b"OC"), id);
+        self
+    }
 }
 
 deref!('a, PropertyList<'a> => Dict<'a>, dict);
